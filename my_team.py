@@ -1,196 +1,396 @@
-# my_team.py
-# ---------------
-# Licensing Information: Please do not distribute or publish solutions to this
-# project. You are free to use and extend these projects for educational
-# purposes.
+import heapq  # keeps frontier sorted by lowest cost for pathfinding
+import random  # picks a random move if we ever get stuck
 
-import random
-import contest.util as util
-
-from contest.capture_agents import CaptureAgent
-from contest.game import Directions
-from contest.util import nearest_point
+import contest.util as util  # helper tools from the pacman game
+from contest.capture_agents import CaptureAgent  # base agent class from the game
+from contest.game import Directions  # north south east west stop constants
+from contest.util import manhattan_distance, nearest_point  # grid distance and rounding helpers
 
 
-#################
-# Team creation #
-#################
-
+# team creation
 def create_team(first_index, second_index, is_red,
                 first='OffensiveAgent', second='DefensiveAgent', num_training=0):
-    """
-    Devuelve los dos agentes que formarán el equipo.
-    """
-    return [eval(first)(first_index), eval(second)(second_index)]
+    if first == 'OffensiveAgent':  # first agent attacks by default
+        agent1 = OffensiveAgent(first_index)
+    else:
+        agent1 = DefensiveAgent(first_index)
+
+    if second == 'DefensiveAgent':  # second agent defends by default
+        agent2 = DefensiveAgent(second_index)
+    else:
+        agent2 = OffensiveAgent(second_index)
+
+    return [agent1, agent2]
 
 
-##########
-# Agents #
-##########
+# shared base class for both agents
+class SmartCaptureAgent(CaptureAgent):
 
-class ReflexCaptureAgent(CaptureAgent):
-    """
-    Clase base para nuestros agentes reflejo.
-    Hereda de CaptureAgent y usa evaluate() con features y weights.
-    """
-
-    def __init__(self, index, time_for_computing=.1):
+    def __init__(self, index, time_for_computing=0.1):
         super().__init__(index, time_for_computing)
-        self.start = None
+        self.walls = None  # grid of walls on the map
+        self.width = 0
+        self.height = 0
+        self.mid_x = 0  # x coordinate dividing red and blue sides
+        self.home_border = []  # safe tiles along our side of the middle line
+        self.dead_ends = set()  # tiles inside one way trap corridors
 
-    def register_initial_state(self, game_state):
-        self.start = game_state.get_agent_position(self.index)
-        CaptureAgent.register_initial_state(self, game_state)
+    def register_initial_state(self, game_state):  # runs once before the game starts
+        super().register_initial_state(game_state)
+        self.walls = game_state.get_walls()
+        self.width = self.walls.width
+        self.height = self.walls.height
+        self.mid_x = self.width // 2
 
-    def get_successor(self, game_state, action):
-        """Devuelve el estado sucesor tras ejecutar una accion."""
+        if self.red:  # red is on the left half
+            border_x = self.mid_x - 1
+        else:  # blue is on the right half
+            border_x = self.mid_x
+
+        self.home_border = []
+        for y in range(1, self.height - 1):  # collect all open tiles along the middle border
+            if not self.walls[border_x][y]:
+                self.home_border.append((border_x, y))
+
+        self.dead_ends = self._compute_dead_ends()  # find trap corridors once at the start
+
+    def _compute_dead_ends(self):  # peels away one exit tiles to find full dead end hallways
+        border_set = set(self.home_border)  # border tiles are safe exits so never mark them as traps
+        degree = {}  # counts open exits for each tile
+        neighbors_map = {}
+
+        for x in range(1, self.width - 1):
+            for y in range(1, self.height - 1):
+                if not self.walls[x][y]:
+                    nbrs = []
+                    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                        nx = x + dx
+                        ny = y + dy
+                        if not self.walls[nx][ny]:
+                            nbrs.append((nx, ny))
+                    neighbors_map[(x, y)] = nbrs
+                    degree[(x, y)] = len(nbrs)
+
+        queue = util.Queue()  # queue of dead end tiles to peel back
+        dead_ends = set()
+        for pos, deg in degree.items():
+            if deg <= 1 and pos not in border_set:  # tile with only one way out
+                queue.push(pos)
+                dead_ends.add(pos)
+
+        while not queue.is_empty():  # keep peeling down the corridor until a junction is reached
+            curr = queue.pop()
+            for nbr in neighbors_map[curr]:
+                if nbr not in dead_ends and nbr not in border_set:
+                    degree[nbr] = degree[nbr] - 1
+                    if degree[nbr] <= 1:  # neighbor now has only one exit left too
+                        dead_ends.add(nbr)
+                        queue.push(nbr)
+
+        return dead_ends
+
+    def is_on_home_side(self, pos):  # true if pos is on our half of the map
+        x, y = pos
+        if self.red:
+            return x < self.mid_x
+        else:
+            return x >= self.mid_x
+
+    def get_successor(self, game_state, action):  # simulates taking action and snaps to grid
         successor = game_state.generate_successor(self.index, action)
         pos = successor.get_agent_state(self.index).get_position()
-        if pos != nearest_point(pos):
+        if pos != nearest_point(pos):  # if at a half step move one more time to land on grid
             return successor.generate_successor(self.index, action)
         return successor
 
-    def evaluate(self, game_state, action):
-        """Puntuacion = suma ponderada (features * weights)."""
-        features = self.get_features(game_state, action)
-        weights = self.get_weights(game_state, action)
-        return features * weights
+    def get_non_stop_actions(self, game_state, agent_index):  # legal moves without standing still
+        all_actions = game_state.get_legal_actions(agent_index)
+        actions = []
+        for a in all_actions:
+            if a != Directions.STOP:
+                actions.append(a)
+        if not actions:
+            return all_actions
+        return actions
 
-    def choose_action(self, game_state):
-        """Escoge la accion legal con mayor puntuacion."""
-        actions = game_state.get_legal_actions(self.index)
-        values = [self.evaluate(game_state, a) for a in actions]
-        max_value = max(values)
-        best_actions = [a for a, v in zip(actions, values) if v == max_value]
+    def closest_distance(self, pos, targets):  # shortest maze distance from pos to any target
+        best_dist = float('inf')
+        for t in targets:
+            d = self.get_maze_distance(pos, t)
+            if d < best_dist:
+                best_dist = d
+        return best_dist
 
-        # Si quedan solo 2 comidas o menos, corre directo a casa para asegurar la victoria
-        food_left = len(self.get_food(game_state).as_list())
-        if food_left <= 2:
-            best_dist = 9999
-            best_action = None
-            for action in actions:
-                successor = self.get_successor(game_state, action)
-                pos2 = successor.get_agent_position(self.index)
-                dist = self.get_maze_distance(self.start, pos2)
-                if dist < best_dist:
-                    best_action = action
-                    best_dist = dist
+    def a_star_search(self, start_pos, goals, cost_fn=None, max_expansions=600):  # finds safest shortest path to nearest goal
+        if not goals:
+            return None
+
+        start = (int(round(start_pos[0])), int(round(start_pos[1])))
+        goal_set = set()
+        for g in goals:
+            goal_set.add((int(round(g[0])), int(round(g[1]))))
+
+        if start in goal_set:
+            return Directions.STOP
+
+        def heuristic(pos):  # straight grid distance to closest goal
+            best_h = float('inf')
+            for g in goal_set:
+                h = abs(pos[0] - g[0]) + abs(pos[1] - g[1])
+                if h < best_h:
+                    best_h = h
+            return best_h
+
+        frontier = []  # priority queue holding total score cost so far tile and first move
+        heapq.heappush(frontier, (heuristic(start), 0.0, start, None))
+        best_g = {start: 0.0}
+        expansions = 0
+
+        directions = [
+            (Directions.NORTH, (0, 1)),
+            (Directions.SOUTH, (0, -1)),
+            (Directions.EAST, (1, 0)),
+            (Directions.WEST, (-1, 0)),
+        ]
+
+        while frontier and expansions < max_expansions:
+            f_val, g, curr, first_action = heapq.heappop(frontier)
+            if curr in goal_set:  # reached a goal so return the first step that started this path
+                return first_action
+
+            if g > best_g.get(curr, float('inf')):  # skip if we already found a cheaper way here
+                continue
+
+            expansions = expansions + 1
+            for action, (dx, dy) in directions:
+                nx = curr[0] + dx
+                ny = curr[1] + dy
+                if self.walls[nx][ny]:
+                    continue
+
+                nxt = (nx, ny)
+                if cost_fn is not None:  # ask custom cost function how risky this tile is
+                    step_cost = cost_fn(nxt)
+                else:
+                    step_cost = 1.0
+
+                if step_cost >= 1e9:  # huge cost means never step on this tile
+                    continue
+
+                new_g = g + step_cost
+                if new_g < best_g.get(nxt, float('inf')):  # found a cheaper path to neighbor
+                    best_g[nxt] = new_g
+                    f = new_g + heuristic(nxt)
+                    if first_action is None:
+                        act = action
+                    else:
+                        act = first_action
+                    heapq.heappush(frontier, (f, new_g, nxt, act))
+
+        return None
+
+
+# attacker agent
+class OffensiveAgent(SmartCaptureAgent):
+
+    def choose_action(self, game_state):  # picks best attacking move each turn
+        my_state = game_state.get_agent_state(self.index)
+        my_pos = nearest_point(my_state.get_position())
+        carrying = my_state.num_carrying  # dots we are holding right now
+
+        food_list = self.get_food(game_state).as_list()
+        capsules = self.get_capsules(game_state)
+        opponents = self.get_opponents(game_state)
+
+        ghost_positions = []  # visible non scared enemy ghosts
+        closest_ghost_dist = float('inf')
+
+        for idx in opponents:
+            opp = game_state.get_agent_state(idx)
+            if not opp.is_pacman and opp.get_position() is not None and opp.scared_timer <= 1:
+                gpos = nearest_point(opp.get_position())
+                dist = self.get_maze_distance(my_pos, gpos)
+                ghost_positions.append(gpos)
+                if dist < closest_ghost_dist:
+                    closest_ghost_dist = dist
+
+        time_left = game_state.data.timeleft // 4  # rough number of moves left in game
+        dist_to_home = self.closest_distance(my_pos, self.home_border)
+
+        should_return = False  # decide when to bank our carried dots at home
+        if len(food_list) <= 2:  # almost all food eaten so go home to win
+            should_return = True
+        elif carrying >= 5:  # holding five dots so cash them in
+            should_return = True
+        elif carrying >= 1 and time_left <= dist_to_home + 8:  # clock running out so rush home
+            should_return = True
+        elif carrying >= 2 and closest_ghost_dist <= 5:  # ghost nearby while carrying dots
+            should_return = True
+
+        threatened = closest_ghost_dist <= 6  # true when an active ghost is close
+
+        def offensive_cost(pos):  # adds extra cost near ghosts and inside dead ends
+            cost = 1.0
+            for gpos in ghost_positions:
+                d = manhattan_distance(pos, gpos)
+                if d == 0:
+                    return 1e9  # never step onto a ghost
+                elif d == 1:
+                    cost = cost + 200.0
+                elif d == 2:
+                    cost = cost + 50.0
+                elif d <= 4:
+                    cost = cost + 12.0
+            if threatened and pos in self.dead_ends and not self.is_on_home_side(pos):
+                cost = cost + 40.0  # avoid getting cornered in a dead end
+            return cost
+
+        action = None
+        if should_return:
+            action = self.a_star_search(my_pos, self.home_border, cost_fn=offensive_cost)
+        elif threatened and capsules:  # grab a power capsule if chased by a ghost
+            action = self.a_star_search(my_pos, capsules, cost_fn=offensive_cost)
+        elif food_list:
+            safe_food = []  # skip food inside dead ends if a ghost is nearby
+            for f in food_list:
+                if not (threatened and f in self.dead_ends):
+                    safe_food.append(f)
+
+            if safe_food:
+                candidates = safe_food
+            else:
+                candidates = food_list
+
+            food_with_dist = []  # pair each food with its distance to find nearest eight
+            for f in candidates:
+                d = self.get_maze_distance(my_pos, f)
+                food_with_dist.append((d, f))
+            food_with_dist.sort()
+
+            targets = []
+            for d, f in food_with_dist[:8]:
+                targets.append(f)
+
+            action = self.a_star_search(my_pos, targets, cost_fn=offensive_cost)
+
+        if action is not None and action in game_state.get_legal_actions(self.index):
+            return action
+
+        # fallback if path search is blocked pick move farthest from ghosts
+        legal = self.get_non_stop_actions(game_state, self.index)
+        if ghost_positions:
+            best_action = legal[0]
+            best_ghost_dist = -1.0
+            for a in legal:
+                next_pos = nearest_point(self.get_successor(game_state, a).get_agent_position(self.index))
+                d = self.closest_distance(next_pos, ghost_positions)
+                if d > best_ghost_dist:
+                    best_ghost_dist = d
+                    best_action = a
             return best_action
 
-        return random.choice(best_actions)
-
-    def get_features(self, game_state, action):
-        features = util.Counter()
-        successor = self.get_successor(game_state, action)
-        features['successor_score'] = self.get_score(successor)
-        return features
-
-    def get_weights(self, game_state, action):
-        return {'successor_score': 1.0}
+        return random.choice(legal)
 
 
-class OffensiveAgent(ReflexCaptureAgent):
-    """
-    Agente Atacante:
-    - Entra al campo enemigo y busca comida.
-    - Huye de los fantasmas activos que esten a 5 casillas o menos.
-    - Si lleva comida encima, le atrae volver a su lado a depositar puntos.
-    - Busca capsulas si hay disponibles.
-    - Evita detenerse (Directions.STOP).
-    """
+# defender agent
+class DefensiveAgent(SmartCaptureAgent):
 
-    def get_features(self, game_state, action):
-        features = util.Counter()
-        successor = self.get_successor(game_state, action)
-        my_state = successor.get_agent_state(self.index)
-        my_pos = my_state.get_position()
+    def __init__(self, index, time_for_computing=0.1):
+        super().__init__(index, time_for_computing)
+        self.last_eaten_food = None  # remembers where an unseen invader last ate our food
 
-        food_list = self.get_food(successor).as_list()
-        features['successor_score'] = -len(food_list)
+    def _update_last_eaten_food(self, game_state):  # checks if any defended dot vanished since last turn
+        prev_obs = self.get_previous_observation()
+        if prev_obs is not None:
+            prev_food = set(self.get_food_you_are_defending(prev_obs).as_list())
+            curr_food = set(self.get_food_you_are_defending(game_state).as_list())
+            for f in prev_food:
+                if f not in curr_food:
+                    self.last_eaten_food = f
+                    return
 
-        # Distancia a la comida mas cercana
-        if food_list:
-            min_food_dist = min(self.get_maze_distance(my_pos, f) for f in food_list)
-            features['distance_to_food'] = min_food_dist
+    def choose_action(self, game_state):  # picks best defending move each turn
+        self._update_last_eaten_food(game_state)
 
-        # Si lleva bolitas de comida, incentivar regresar a base para puntuarlas
-        carrying = my_state.num_carrying
-        if carrying > 0:
-            dist_home = self.get_maze_distance(my_pos, self.start)
-            features['return_home'] = dist_home * carrying
+        my_state = game_state.get_agent_state(self.index)
+        my_pos = nearest_point(my_state.get_position())
+        opponents = self.get_opponents(game_state)
 
-        # Huir de fantasmas no asustados
-        enemies = [successor.get_agent_state(i) for i in self.get_opponents(successor)]
-        active_ghosts = [e for e in enemies if not e.is_pacman and e.get_position() is not None and e.scared_timer == 0]
-        if active_ghosts:
-            ghost_dists = [self.get_maze_distance(my_pos, g.get_position()) for g in active_ghosts]
-            closest_ghost = min(ghost_dists)
-            if closest_ghost <= 5:
-                features['danger'] = closest_ghost
+        closest_inv_pos = None  # closest visible invader on our side
+        closest_inv_dist = float('inf')
+        any_invader_present = False
 
-        # Comer capsulas de poder
-        capsules = self.get_capsules(game_state)
-        if capsules:
-            features['distance_to_capsule'] = min(self.get_maze_distance(my_pos, c) for c in capsules)
+        for idx in opponents:
+            opp = game_state.get_agent_state(idx)
+            if opp.is_pacman:
+                any_invader_present = True
+                if opp.get_position() is not None:
+                    pos = nearest_point(opp.get_position())
+                    dist = self.get_maze_distance(my_pos, pos)
+                    if dist < closest_inv_dist:
+                        closest_inv_dist = dist
+                        closest_inv_pos = pos
 
-        # Penalizar quedarse quieto
-        if action == Directions.STOP:
-            features['stop'] = 1
+        if not any_invader_present or my_pos == self.last_eaten_food:  # clear old food alert once safe or checked
+            self.last_eaten_food = None
 
-        return features
+        # if scared keep a safe two step distance from visible invader
+        if my_state.scared_timer > 0 and closest_inv_pos is not None:
+            legal = self.get_non_stop_actions(game_state, self.index)
+            best_action = None
+            best_diff = float('inf')
+            for a in legal:
+                next_pos = nearest_point(self.get_successor(game_state, a).get_agent_position(self.index))
+                if self.is_on_home_side(next_pos):
+                    diff = abs(self.get_maze_distance(next_pos, closest_inv_pos) - 2)
+                    if diff < best_diff:
+                        best_diff = diff
+                        best_action = a
+            if best_action is not None:
+                return best_action
 
-    def get_weights(self, game_state, action):
-        return {
-            'successor_score': 100,
-            'distance_to_food': -1,
-            'return_home': -2,
-            'danger': 10,
-            'distance_to_capsule': -1,
-            'stop': -50,
-        }
+        def home_only_cost(pos):  # keeps defender on our side of the map
+            if self.is_on_home_side(pos):
+                return 1.0
+            else:
+                return 1e9
 
+        # chase visible invader directly
+        if closest_inv_pos is not None and my_state.scared_timer == 0:
+            action = self.a_star_search(my_pos, [closest_inv_pos], cost_fn=home_only_cost)
+            if action is not None:
+                return action
 
-class DefensiveAgent(ReflexCaptureAgent):
-    """
-    Agente Defensor:
-    - Se queda en nuestro territorio como fantasma.
-    - Si un Pacman enemigo invade nuestro lado, lo persigue y lo elimina.
-    - Evita quedarse quieto o cambiar de direccion erráticamente.
-    """
+        # otherwise head toward where an unseen invader just ate our food
+        if self.last_eaten_food is not None and any_invader_present:
+            action = self.a_star_search(my_pos, [self.last_eaten_food], cost_fn=home_only_cost)
+            if action is not None:
+                return action
 
-    def get_features(self, game_state, action):
-        features = util.Counter()
-        successor = self.get_successor(game_state, action)
-        my_state = successor.get_agent_state(self.index)
-        my_pos = my_state.get_position()
+        # otherwise patrol the border tile closest to our remaining food
+        defended_food = self.get_food_you_are_defending(game_state).as_list()
+        if defended_food and self.home_border:
+            best_border = self.home_border[0]
+            best_dist = float('inf')
+            for b in self.home_border:
+                d = self.closest_distance(b, defended_food)
+                if d < best_dist:
+                    best_dist = d
+                    best_border = b
 
-        # Prioridad: quedarse en su propio lado
-        features['on_defense'] = 1
-        if my_state.is_pacman:
-            features['on_defense'] = 0
+            if my_pos != best_border:
+                action = self.a_star_search(my_pos, [best_border], cost_fn=home_only_cost)
+                if action is not None:
+                    return action
 
-        # Detectar y perseguir invasores
-        enemies = [successor.get_agent_state(i) for i in self.get_opponents(successor)]
-        invaders = [e for e in enemies if e.is_pacman and e.get_position() is not None]
-        features['num_invaders'] = len(invaders)
-        if invaders:
-            dists = [self.get_maze_distance(my_pos, e.get_position()) for e in invaders]
-            features['invader_distance'] = min(dists)
+        # fallback pick a random move that stays on our side
+        legal = self.get_non_stop_actions(game_state, self.index)
+        home_legal = []
+        for a in legal:
+            next_pos = nearest_point(self.get_successor(game_state, a).get_agent_position(self.index))
+            if self.is_on_home_side(next_pos):
+                home_legal.append(a)
 
-        # Penalizar stop y reversa innecesaria
-        if action == Directions.STOP:
-            features['stop'] = 1
-        rev = Directions.REVERSE[game_state.get_agent_state(self.index).configuration.direction]
-        if action == rev:
-            features['reverse'] = 1
-
-        return features
-
-    def get_weights(self, game_state, action):
-        return {
-            'num_invaders': -1000,
-            'on_defense': 100,
-            'invader_distance': -10,
-            'stop': -100,
-            'reverse': -2,
-        }
+        if home_legal:
+            return random.choice(home_legal)
+        return random.choice(legal)
